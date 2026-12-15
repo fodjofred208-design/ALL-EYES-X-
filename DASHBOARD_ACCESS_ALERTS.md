@@ -37,3 +37,20 @@ $env:AEX_LOGIN_GEOLOOKUP = '0'
 ```
 
 Rebuild the frontend with `npm run build` before using stable mode, and restart the server after updating its source. This feature does not add operating-system notifications, identify every human, secure the dashboard, or guarantee that a remote network IP/location can be determined.
+
+## Authenticated page navigation
+
+Dashboard navigation is logged as `DASHBOARD NAVIGATION` on the Flask terminal (or, when started via the project script, follow `Get-Content .\logs\flask.err.log -Wait`). It contains the signed-in account, allowlisted page name, direct peer IP, and `viewer_device: not verified`. Behind Caddy the peer is normally the proxy, not the browser. These are best-effort browser-reported events, not tamper-proof access records: a browser can suppress or forge its own reports. Selecting an agent in the dashboard does not establish that agent as the viewer. No navigation message is sent to the notification bell, because the existing notification socket is globally broadcast.
+
+## Agent routes and Windows inventory
+
+With no URL configuration, the agent tries loopback, `https://all-eyes-x-server.bittern-adelie.ts.net`, then `http://100.70.239.62:5000`. Verify these addresses and ports against your own Caddy, firewall and Tailscale setup; they are not detected or configured automatically. An explicit command-line URL or `ALL_EYES_SERVER` remains the only candidate by default. To specify ordered alternatives in PowerShell, for example:
+
+```powershell
+$env:ALL_EYES_SERVERS = 'https://your-server.example,http://100.x.y.z:5000'
+python .\client\client.py
+```
+
+A command-line URL takes priority and the list supplies its alternates. If both environment variables are set without a command-line URL, `ALL_EYES_SERVERS` takes priority. Probes use the application endpoint; ping is informational and is not required. Network labels are hints, not proof of LAN, VPN or physical location. HTTP is unencrypted by the application; use it only on a trusted, protected network. Certificate validation errors stop automatic fallback rather than silently downgrade TLS. Once connected, automatic switching requires the same backend process ID; this is a consistency check, **not authentication**. Restart the agent after verifying the server if the backend process has restarted and the alternate is refused. A server that does not provide the identity endpoint cannot support this automatic failover.
+
+Fixed Windows hardware inventory queries use PowerShell CIM instead of requiring `wmic`; managed inventory aliases use CIM or registry queries. PowerShell, CIM and appropriate access rights must be available; Windows behavior should be verified on the actual machine. Custom shell commands entered by an operator are not rewritten.

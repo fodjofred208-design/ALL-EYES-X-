@@ -10,6 +10,7 @@ import ConstellationBackground from './components/ConstellationBackground';
 import Dashboard from './pages/Dashboard';
 import { DashboardProvider } from './context/DashboardContext';
 import { useDevices } from './context/DeviceContext';
+import { apiFetch } from './utils/api';
 import { WelcomeProvider, useWelcome } from './context/WelcomeContext';
 import WelcomeExperience from './components/welcome/WelcomeExperience';
 import NotificationCenter from './components/NotificationCenter';
@@ -163,6 +164,27 @@ const AppContent: React.FC = () => {
   const location = useLocation();
   const { show, dismiss, reset } = useWelcome();
   const lastPath = useRef(location.pathname);
+
+  // This records the authenticated browser's page, not the selected agent's
+  // location. The backend accepts known paths and records the session account.
+  const lastReportedPage = useRef('');
+  React.useEffect(() => {
+    if (!isAuthenticated) {
+      lastReportedPage.current = '';
+      return;
+    }
+    const path = location.pathname;
+    // /login and unknown routes are transient before React Router redirects.
+    const known = ['/', '/analysis', '/topology', '/alerts', '/chart-analysis',
+      '/devices', '/live_monitor', '/terminal', '/multi-shell', '/device-wall',
+      '/webcam', '/touch_monitor', '/p2p_share', '/security'];
+    if (!known.includes(path) && !/^\/device\/[A-Za-z0-9_.-]{1,128}$/.test(path)) return;
+    if (lastReportedPage.current === path) return;
+    lastReportedPage.current = path;
+    void apiFetch('/api/audit/navigation', {
+      method: 'POST', body: JSON.stringify({ path }),
+    }).catch((err) => console.warn('[Navigation audit] Unable to report page:', err));
+  }, [isAuthenticated, location.pathname]);
 
   // REAL navigation (sidebar click) hides Welcome for this session.
   // StrictMode-proof: on mount lastPath === current path → no dismiss.

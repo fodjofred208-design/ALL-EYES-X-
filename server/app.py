@@ -33,6 +33,7 @@ import shutil
 import sqlite3
 import ipaddress
 import requests
+import re
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATABASE_PATH = os.path.join(BASE_DIR, "aeyes_data.db")
 from datetime import datetime, timedelta
@@ -1671,6 +1672,36 @@ def _safe_dashboard_alert(kind):
         logger.exception('Dashboard access alert failed')
 
 
+# Dashboard navigation is self-reported by an authenticated browser. It does
+# not establish which enrolled agent/device the browser is running on.
+_NAVIGATION_PAGES = {
+    '/': 'Command Center', '/analysis': 'Analysis', '/topology': 'Topology',
+    '/alerts': 'Alert Panel', '/chart-analysis': 'Chart Analysis',
+    '/devices': 'Devices', '/live_monitor': 'Live Monitor', '/terminal': 'Terminal',
+    '/multi-shell': 'Multi Shell', '/device-wall': 'Device Wall', '/webcam': 'Webcam',
+    '/touch_monitor': 'Touch Monitor', '/p2p_share': 'P2P Share', '/security': 'Security',
+}
+
+
+@app.route('/api/audit/navigation', methods=['POST'])
+@login_required
+def dashboard_navigation():
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict) or not isinstance(data.get('path'), str):
+        return jsonify({'error': 'Invalid path'}), 400
+    path = data['path']
+    label = 'Device Detail' if re.fullmatch(r'/device/[A-Za-z0-9_.-]{1,128}', path) else _NAVIGATION_PAGES.get(path)
+    if not label:
+        return jsonify({'error': 'Unknown dashboard page'}), 400
+    peer = _valid_ip(request.remote_addr) or 'unavailable'
+    logger.info('DASHBOARD NAVIGATION %s', json.dumps({
+        'viewer_account': _alert_text(session.get('user'), 80), 'page': label,
+        'peer_ip': peer, 'viewer_device': 'not verified',
+        'note': 'browser-reported navigation',
+    }, ensure_ascii=True))
+    return jsonify({'success': True}), 200
+
+
 @app.route('/api/auth/login-visit', methods=['POST'])
 def dashboard_login_visit():
     # Explicit frontend signal for Vite, which serves /login itself. It carries
@@ -1931,6 +1962,16 @@ def serve_favicon():
 # ============================================================
 # FIX #2: DEVICE ID CONSISTENCY
 # ============================================================
+# A process-scoped identifier prevents accidental automatic failover to a
+# different ALL EYES X backend. It is not an authentication credential.
+_AGENT_PROCESS_ID = uuid.uuid4().hex
+
+
+@app.route('/api/agent/server-info', methods=['GET'])
+def agent_server_info():
+    return jsonify({'service': 'ALL EYES X', 'process_id': _AGENT_PROCESS_ID, 'protocol': 1}), 200
+
+
 @app.route('/api/register', methods=['POST'])
 def api_register():
     try:

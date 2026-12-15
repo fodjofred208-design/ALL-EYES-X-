@@ -216,13 +216,73 @@ def capability_profile():
     }
 
 
+# WMIC has been removed on recent Windows 11 systems. Legacy inventory code
+# expects WMIC-shaped text, so adapt fixed internal queries to PowerShell CIM
+# without changing the existing inventory schema or executing arbitrary input.
+def _windows_cim_compat(command, shell=False, timeout=10, stderr=None, universal_newlines=False, text=False):
+    import csv
+    cmd = ' '.join(command) if isinstance(command, (list, tuple)) else str(command)
+    match = re.fullmatch(r'wmic\s+(?:path\s+)?([A-Za-z0-9_]+)(?:\s+where\s+"NetEnabled=TRUE")?\s+get\s+([A-Za-z0-9_,]+)(?:\s+/format:(csv|list))?', cmd.strip(), re.IGNORECASE)
+    classes = {'cpu': 'Win32_Processor', 'memorychip': 'Win32_PhysicalMemory',
+               'computersystem': 'Win32_ComputerSystem', 'diskdrive': 'Win32_DiskDrive',
+               'logicaldisk': 'Win32_LogicalDisk', 'nic': 'Win32_NetworkAdapter',
+               'bios': 'Win32_BIOS', 'baseboard': 'Win32_BaseBoard',
+               'os': 'Win32_OperatingSystem', 'win32_pnpentity': 'Win32_PnPEntity',
+               'win32_videocontroller': 'Win32_VideoController'}
+    if not match or match.group(1).lower() not in classes:
+        raise ValueError('Unsupported Windows inventory query')
+    class_name = classes[match.group(1).lower()]
+    field_names = {name.lower(): name for name in (
+        'Name', 'SerialNumber', 'NumberOfCores', 'NumberOfLogicalProcessors', 'MaxClockSpeed',
+        'Capacity', 'Speed', 'Manufacturer', 'PartNumber', 'MemoryType', 'TotalPhysicalMemory',
+        'AdapterRAM', 'DriverVersion', 'AdapterCompatibility', 'DeviceID', 'Size', 'FreeSpace',
+        'DriveType', 'VolumeName', 'Model', 'InterfaceType', 'MediaType', 'MACAddress',
+        'Description', 'SMBIOSBIOSVersion', 'Product', 'Version', 'SystemType', 'Caption',
+        'OSArchitecture', 'BuildNumber')}
+    requested = match.group(2).split(',')
+    if any(f.lower() not in field_names for f in requested):
+        raise ValueError('Unsupported Windows inventory field')
+    fields = [field_names[f.lower()] for f in requested]
+    # The existing CPU collector expects the traditional CSV order.
+    if class_name == 'Win32_Processor' and len(fields) > 1:
+        fields = sorted(fields, key=str.lower)
+    props = ','.join(fields)
+    filt = " -Filter 'NetEnabled=True'" if 'where' in cmd.lower() else ''
+    ps = f"[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); $ErrorActionPreference='Stop'; @(Get-CimInstance -ClassName {class_name}{filt} | Select-Object {props}) | ConvertTo-Json -Compress -Depth 3"
+    output = subprocess.check_output(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', ps],
+                                     timeout=timeout, stderr=subprocess.DEVNULL)
+    raw = output.decode('utf-8-sig', errors='replace') if isinstance(output, bytes) else output
+    rows = json.loads(raw) if raw.strip() else []
+    if isinstance(rows, dict): rows = [rows]
+    if not isinstance(rows, list): raise ValueError('Invalid CIM output')
+    def get(row, field):
+        if not isinstance(row, dict): return ''
+        value = next((v for k, v in row.items() if str(k).lower() == field.lower()), '')
+        return '' if value is None else str(value).replace('\r', ' ').replace('\n', ' ')
+    fmt = (match.group(3) or '').lower()
+    stream = io.StringIO(newline='')
+    if fmt == 'csv':
+        writer = csv.writer(stream, lineterminator='\n')
+        writer.writerow(['Node'] + fields)
+        for row in rows: writer.writerow([platform.node()] + [get(row, f) for f in fields])
+    elif fmt == 'list':
+        for row in rows:
+            for field in fields: stream.write(f'{field}={get(row, field)}\n')
+            stream.write('\n')
+    else:
+        stream.write('  '.join(fields) + '\n')
+        for row in rows: stream.write('  '.join(get(row, f) for f in fields) + '\n')
+    result = stream.getvalue()
+    return result if universal_newlines or text else result.encode('utf-8')
+
+
 def get_peripherals_info():
     """Return connected peripherals using the best available OS method."""
     devices = []
     kind = platform_kind()
     try:
         if kind == 'windows':
-            output = subprocess.check_output(
+            output = _windows_cim_compat(
                 ['wmic', 'path', 'Win32_PnPEntity', 'get', 'Name'],
                 universal_newlines=True, timeout=12, stderr=subprocess.DEVNULL
             )
@@ -254,6 +314,12 @@ def get_peripherals_info():
 # CONFIGURATION
 # ============================================================
 SERVER_URL = "http://100.70.239.62:5000"
+DEFAULT_SERVER_URLS = [
+    'http://127.0.0.1:5000',
+    'https://all-eyes-x-server.bittern-adelie.ts.net',
+    'http://100.70.239.62:5000',
+]
+SERVER_CANDIDATES = []
 DEVICE_ID_CACHE = os.path.join(os.path.expanduser('~'), '.alleyesx_device_id')
 # Defined at module level so the client stays importable (tests, Termux wrapper,
 # embedding). __main__ overwrites it with generate_device_id().
@@ -358,7 +424,7 @@ def get_disk_serial():
         return _disk_serial_cache
     try:
         if sys.platform == 'win32':
-            output = subprocess.check_output('wmic diskdrive get serialnumber', shell=True, timeout=10).decode()
+            output = _windows_cim_compat('wmic diskdrive get serialnumber', shell=True, timeout=10).decode()
             lines = [l.strip() for l in output.split('\n') if l.strip()]
             if len(lines) > 1:
                 _disk_serial_cache = lines[1]
@@ -781,7 +847,7 @@ def get_geo_location():
 def get_cpu_info():
     try:
         if sys.platform == 'win32':
-            output = subprocess.check_output('wmic cpu get name', shell=True, timeout=10).decode()
+            output = _windows_cim_compat('wmic cpu get name', shell=True, timeout=10).decode()
             lines = [l.strip() for l in output.split('\n') if l.strip()]
             return lines[1] if len(lines) > 1 else 'Unknown'
         elif sys.platform == 'linux':
@@ -816,7 +882,7 @@ def get_ram_info():
 def get_ram_total_gb():
     try:
         if sys.platform == 'win32':
-            output = subprocess.check_output('wmic memorychip get capacity', shell=True, timeout=10).decode()
+            output = _windows_cim_compat('wmic memorychip get capacity', shell=True, timeout=10).decode()
             total_bytes = 0
             for line in output.split('\n')[1:]:
                 line = line.strip()
@@ -824,7 +890,7 @@ def get_ram_total_gb():
                     total_bytes += int(line)
             if total_bytes:
                 return total_bytes / (1024**3)
-            output2 = subprocess.check_output('wmic computersystem get TotalPhysicalMemory', shell=True, timeout=10).decode()
+            output2 = _windows_cim_compat('wmic computersystem get TotalPhysicalMemory', shell=True, timeout=10).decode()
             for line in output2.split('\n')[1:]:
                 line = line.strip()
                 if line.isdigit():
@@ -1090,7 +1156,7 @@ def collect_processor_info():
     try:
         if sys.platform == 'win32':
             # Use a single wmic query for all CPU details
-            output = subprocess.check_output(
+            output = _windows_cim_compat(
                 'wmic cpu get name,numberofcores,numberoflogicalprocessors,maxclockspeed /format:csv',
                 shell=True, timeout=10, stderr=subprocess.DEVNULL
             ).decode('utf-8', errors='ignore')
@@ -1121,7 +1187,7 @@ def collect_processor_info():
             # If wmic didn't give cores/threads, keep psutil values (already set above)
             if info['model'] == 'Unknown' or not info['model']:
                 # Try alternate query
-                output2 = subprocess.check_output(
+                output2 = _windows_cim_compat(
                     'wmic cpu get name /format:list',
                     shell=True, timeout=5, stderr=subprocess.DEVNULL
                 ).decode('utf-8', errors='ignore')
@@ -1214,7 +1280,7 @@ def collect_memory_info():
     if sys.platform == 'win32':
         try:
             # Get individual memory module details
-            output = subprocess.check_output(
+            output = _windows_cim_compat(
                 'wmic memorychip get capacity,speed,manufacturer,partnumber,memorytype /format:csv',
                 shell=True, timeout=10, stderr=subprocess.DEVNULL
             ).decode('utf-8', errors='ignore')
@@ -1259,7 +1325,7 @@ def collect_memory_info():
             # Memory type mapping
             mem_type = None
             try:
-                output2 = subprocess.check_output(
+                output2 = _windows_cim_compat(
                     'wmic memorychip get memorytype /format:csv',
                     shell=True, timeout=5, stderr=subprocess.DEVNULL
                 ).decode('utf-8', errors='ignore')
@@ -1338,7 +1404,7 @@ def collect_gpu_info():
     
     if sys.platform == 'win32':
         try:
-            output = subprocess.check_output(
+            output = _windows_cim_compat(
                 'wmic path win32_videocontroller get name,adapterram,driverversion,adaptercompatibility /format:csv',
                 shell=True, timeout=10, stderr=subprocess.DEVNULL
             ).decode('utf-8', errors='ignore')
@@ -1465,7 +1531,7 @@ def collect_storage_info():
     if sys.platform == 'win32':
         try:
             # Get logical drives
-            output = subprocess.check_output(
+            output = _windows_cim_compat(
                 'wmic logicaldisk get deviceid,size,freespace,drivetype,volumename /format:csv',
                 shell=True, timeout=10, stderr=subprocess.DEVNULL
             ).decode('utf-8', errors='ignore')
@@ -1508,7 +1574,7 @@ def collect_storage_info():
             
             # Get physical disk models
             try:
-                output2 = subprocess.check_output(
+                output2 = _windows_cim_compat(
                     'wmic diskdrive get model,size,interfacetype,mediatype /format:csv',
                     shell=True, timeout=10, stderr=subprocess.DEVNULL
                 ).decode('utf-8', errors='ignore')
@@ -1674,7 +1740,7 @@ def collect_network_info():
     # Fallback: wmic for Windows
     if not interfaces and sys.platform == 'win32':
         try:
-            output = subprocess.check_output(
+            output = _windows_cim_compat(
                 'wmic nic where "NetEnabled=TRUE" get Name,MACAddress,Speed,Description /format:csv',
                 shell=True, timeout=10, stderr=subprocess.DEVNULL
             ).decode('utf-8', errors='ignore')
@@ -1731,7 +1797,7 @@ def collect_hardware_info():
     if sys.platform == 'win32':
         try:
             # BIOS info
-            output = subprocess.check_output(
+            output = _windows_cim_compat(
                 'wmic bios get manufacturer,name,serialnumber,smbiosbiosversion /format:csv',
                 shell=True, timeout=10, stderr=subprocess.DEVNULL
             ).decode('utf-8', errors='ignore')
@@ -1750,7 +1816,7 @@ def collect_hardware_info():
         
         try:
             # Motherboard info
-            output = subprocess.check_output(
+            output = _windows_cim_compat(
                 'wmic baseboard get manufacturer,product,serialnumber,version /format:csv',
                 shell=True, timeout=10, stderr=subprocess.DEVNULL
             ).decode('utf-8', errors='ignore')
@@ -1769,7 +1835,7 @@ def collect_hardware_info():
         
         try:
             # System info
-            output = subprocess.check_output(
+            output = _windows_cim_compat(
                 'wmic computersystem get manufacturer,model,systemtype,totalphysicalmemory /format:csv',
                 shell=True, timeout=10, stderr=subprocess.DEVNULL
             ).decode('utf-8', errors='ignore')
@@ -1787,7 +1853,7 @@ def collect_hardware_info():
         
         # OS detailed info
         try:
-            output = subprocess.check_output(
+            output = _windows_cim_compat(
                 'wmic os get caption,version,osarchitecture,buildnumber /format:csv',
                 shell=True, timeout=10, stderr=subprocess.DEVNULL
             ).decode('utf-8', errors='ignore')
@@ -2589,11 +2655,14 @@ def _http_json(endpoint, data=None, method='POST', channel='control'):
                 result['error'] = f'HTTP {status}: {detail}'
                 result['status'] = status
             return result
+        except ssl.SSLCertVerificationError as e:
+            _close_conn(channel)
+            return {'error': f'TLS certificate verification failed: {e}', 'error_code': 'tls_verification'}
         except (http.client.HTTPException, ConnectionError, OSError, TimeoutError) as e:
             last_error = e
             _close_conn(channel)
             continue
-    return {'error': f'Connection failed: {last_error}'}
+    return {'error': f'Connection failed: {last_error}', 'error_code': 'connection_failed'}
 
 
 def api_request(endpoint, data=None, method='POST'):
@@ -2607,6 +2676,52 @@ def api_request_raw(endpoint, data, method='POST'):
     if isinstance(result, dict) and 'Connection failed' in str(result.get('error', '')):
         return {'error': 'send_failed'}
     return result
+
+
+def _route_hint(url):
+    """Describe an address conservatively; this is not proof of network topology."""
+    try:
+        host = urlparse(url).hostname
+        answers = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        addresses = [ipaddress.ip_address(item[4][0].split('%')[0]) for item in answers]
+        if any(a.is_loopback for a in addresses):
+            return 'local loopback (same machine)'
+        if any(a.version == 4 and a in ipaddress.ip_network('100.64.0.0/10') for a in addresses):
+            return 'overlay / shared address (possibly Tailscale)'
+        try:
+            import psutil
+            for entries in psutil.net_if_addrs().values():
+                for entry in entries:
+                    if entry.family not in (socket.AF_INET, socket.AF_INET6) or not entry.netmask:
+                        continue
+                    try:
+                        network = ipaddress.ip_network(f"{entry.address.split('%')[0]}/{entry.netmask.split('%')[0]}", strict=False)
+                        if any(a.version == network.version and a in network for a in addresses):
+                            return 'same subnet (LAN candidate)'
+                    except ValueError:
+                        continue
+        except (ImportError, OSError):
+            pass
+        return 'remote or unknown route'
+    except (ValueError, OSError, TypeError):
+        return 'unknown (DNS or address unavailable)'
+
+
+def _ping_hint(url):
+    """Optional ICMP diagnostic only; never use failure as a reachability gate."""
+    host = urlparse(url).hostname
+    if not host or not shutil.which('ping'):
+        return 'not available'
+    cmd = ['ping', '-n', '1', '-w', '1000', host] if sys.platform == 'win32' else ['ping', '-c', '1', '-W', '1', host]
+    try:
+        return 'reply received' if subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.5).returncode == 0 else 'no reply (may be blocked)'
+    except (OSError, subprocess.TimeoutExpired):
+        return 'not available or timed out'
+
+
+def _can_failover(result):
+    return result.get('error_code') == 'connection_failed' or result.get('status') in (502, 503, 504)
+
 
 
 # ============================================================
@@ -2982,16 +3097,16 @@ def resolve_managed_command(command):
     if win:
         commands = {
             'sys_info': 'systeminfo',
-            'os_info': 'wmic os get Caption,Version,BuildNumber,OSArchitecture /format:list',
+            'os_info': 'powershell -NoProfile -Command "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,OSArchitecture | Format-List"',
             'hostname': 'hostname',
             'whoami': 'whoami',
             'uptime': 'powershell -NoProfile -Command "(Get-CimInstance Win32_OperatingSystem).LastBootUpTime"',
-            'cpu_info': 'wmic cpu get Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed',
+            'cpu_info': 'powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed"',
             'cpu_usage': 'powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Select-Object LoadPercentage"',
-            'mem_info': 'wmic computersystem get TotalPhysicalMemory',
+            'mem_info': 'powershell -NoProfile -Command "Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory"',
             'mem_usage': 'powershell -NoProfile -Command "Get-CimInstance Win32_OperatingSystem | Select-Object FreePhysicalMemory,TotalVisibleMemorySize"',
-            'disk_usage': 'wmic logicaldisk get DeviceID,Size,FreeSpace,FileSystem,VolumeName',
-            'disk_list': 'wmic diskdrive get Model,Size,Status,InterfaceType',
+            'disk_usage': 'powershell -NoProfile -Command "Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,Size,FreeSpace,FileSystem,VolumeName"',
+            'disk_list': 'powershell -NoProfile -Command "Get-CimInstance Win32_DiskDrive | Select-Object Model,Size,Status,InterfaceType"',
             'ip_config': 'ipconfig /all',
             'net_interfaces': 'netsh interface show interface',
             'route_table': 'route print',
@@ -3004,22 +3119,22 @@ def resolve_managed_command(command):
             'defender_status': 'powershell -NoProfile -Command "Get-MpComputerStatus"',
             'process_list': 'tasklist /v',
             'services_list': 'sc query type= service state= all',
-            'startup_items': 'wmic startup get Caption,Command,Location,User',
+            'startup_items': 'powershell -NoProfile -Command "Get-CimInstance Win32_StartupCommand | Select-Object Caption,Command,Location,User"',
             'scheduled_tasks': 'schtasks /query /fo LIST /v',
             'users': 'net user',
             'logged_user': 'whoami /user',
             'sessions': 'query user',
             'env_vars': 'set',
-            'installed_apps': 'wmic product get Name,Version',
-            'hotfixes': 'wmic qfe list brief',
+            'installed_apps': 'powershell -NoProfile -Command "Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*,HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\* -ErrorAction SilentlyContinue | Where-Object DisplayName | Select-Object DisplayName,DisplayVersion"',
+            'hotfixes': 'powershell -NoProfile -Command "Get-CimInstance Win32_QuickFixEngineering | Select-Object HotFixID,Description,InstalledOn"',
             'event_errors': 'wevtutil qe System /c:30 /rd:true /f:text /q:"*[System[(Level=2)]]"',
             'event_security_recent': 'wevtutil qe Security /c:30 /rd:true /f:text',
-            'usb_devices': 'wmic path Win32_USBControllerDevice get Dependent',
-            'battery_status': 'wmic path Win32_Battery get BatteryStatus,EstimatedChargeRemaining',
+            'usb_devices': 'powershell -NoProfile -Command "Get-CimInstance Win32_PnPEntity | Where-Object PNPClass -eq USB | Select-Object Name,Status"',
+            'battery_status': 'powershell -NoProfile -Command "Get-CimInstance Win32_Battery | Select-Object BatteryStatus,EstimatedChargeRemaining"',
             'wifi_status': 'netsh wlan show interfaces',
             'wifi_profiles': 'netsh wlan show profiles',
             'shares': 'net share',
-            'printers': 'wmic printer get Name,Default,WorkOffline',
+            'printers': 'powershell -NoProfile -Command "Get-CimInstance Win32_Printer | Select-Object Name,Default,WorkOffline"',
             'drivers': 'driverquery /v',
             'current_dir': 'cd',
             'list_home': 'dir %USERPROFILE%',
@@ -3302,6 +3417,43 @@ class ALLEYESXClient:
         self.touch_event_id = 0
         self._network_location = None
         self._network_location_thread = None
+        self._server_process_id = None
+
+    def _select_server(self, alternate_only=False):
+        """Use app-level probes; never switch an established agent to another process."""
+        global SERVER_URL
+        original = SERVER_URL
+        if alternate_only and not self._server_process_id:
+            print('[-] Cannot verify an alternate against this backend; retrying current URL.', flush=True)
+            return False
+        urls = SERVER_CANDIDATES or [original]
+        for url in urls:
+            if alternate_only and url.rstrip('/') == original.rstrip('/'):
+                continue
+            SERVER_URL = url
+            _close_all_conns()
+            print(f'[*] Checking {url}: {_route_hint(url)}; ICMP {_ping_hint(url)}', flush=True)
+            result = api_request('/api/agent/server-info', method='GET')
+            if result.get('error_code') == 'tls_verification':
+                print('[-] TLS certificate verification failed; automatic fallback stopped.', flush=True)
+                SERVER_URL = original
+                _close_all_conns()
+                return False
+            identity = result.get('process_id')
+            if result.get('service') != 'ALL EYES X' or not isinstance(identity, str) or not identity:
+                print(f"[-] Server probe failed: {result.get('error', 'not an ALL EYES X server')}", flush=True)
+                continue
+            if self._server_process_id and identity != self._server_process_id:
+                print('[-] Refusing alternate: backend process identity differs. Restart agent after verifying server.', flush=True)
+                continue
+            self._server_process_id = identity
+            print(f'[+] Server route selected: {url} ({_route_hint(url)})', flush=True)
+            if urlparse(url).scheme == 'http' and not (urlparse(url).hostname in ('localhost', '127.0.0.1', '::1')):
+                print('[!] HTTP is not encrypted by the application. Use only an authorized protected network.', flush=True)
+            return True
+        SERVER_URL = original
+        _close_all_conns()
+        return False
 
     def _collect_network_location(self):
         # Optional internet lookups must never block the first registration.
@@ -3325,6 +3477,8 @@ class ALLEYESXClient:
             self._network_location_thread = threading.Thread(target=self._collect_network_location, daemon=True)
             self._network_location_thread.start()
         print(f'[*] Connecting to {SERVER_URL}...', flush=True)
+        if len(SERVER_CANDIDATES) > 1:
+            self._select_server()
         attempt = 0
         while True:
             attempt += 1
@@ -3359,6 +3513,8 @@ class ALLEYESXClient:
             wait = min(5 * attempt, 60)
             err_msg = result.get('error', result.get('message', 'Unknown error'))
             print(f"[-] Registration attempt {attempt} failed: {err_msg}")
+            if _can_failover(result) and len(SERVER_CANDIDATES) > 1:
+                self._select_server(alternate_only=True)
             print(f"[*] Retrying in {wait}s...")
             time.sleep(wait)
 
@@ -3404,6 +3560,12 @@ class ALLEYESXClient:
             # no way to tell why. Report the first failure, then every 12th
             # (~1/minute) so a long outage is visible without flooding the log.
             self._hb_failures = getattr(self, '_hb_failures', 0) + 1
+            if self._hb_failures >= 2 and _can_failover(result) and len(SERVER_CANDIDATES) > 1:
+                if self._select_server(alternate_only=True):
+                    self.registered = False
+                    self._hb_failures = 0
+                    print('[*] Re-registering via alternate route with matching backend process ID (not authentication).', flush=True)
+                    return
             if self._hb_failures == 1 or self._hb_failures % 12 == 0:
                 print(
                     f"[-] Heartbeat failed ({self._hb_failures} in a row): {err}. "
@@ -3790,11 +3952,21 @@ class ALLEYESXClient:
 # ENTRY POINT
 # ============================================================
 if __name__ == '__main__':
+    configured = [x.strip().rstrip('/') for x in os.environ.get('ALL_EYES_SERVERS', '').split(',') if x.strip()]
     if len(sys.argv) > 1:
-        SERVER_URL = sys.argv[1]
+        SERVER_URL = sys.argv[1].rstrip('/')
+        # Explicit URLs stay explicit unless the operator configures alternates.
+        SERVER_CANDIDATES = list(dict.fromkeys([SERVER_URL] + configured))
+    elif configured:
+        SERVER_CANDIDATES = list(dict.fromkeys(configured))
+        SERVER_URL = SERVER_CANDIDATES[0]
+    elif os.environ.get('ALL_EYES_SERVER'):
+        SERVER_URL = os.environ['ALL_EYES_SERVER'].rstrip('/')
+        SERVER_CANDIDATES = [SERVER_URL]
     else:
-        SERVER_URL = os.environ.get('ALL_EYES_SERVER', SERVER_URL)
-    
+        SERVER_CANDIDATES = list(DEFAULT_SERVER_URLS)
+        SERVER_URL = SERVER_CANDIDATES[0]
+
     DEVICE_ID = generate_device_id()
     client = ALLEYESXClient()
     client.run()
