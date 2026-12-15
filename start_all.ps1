@@ -1,5 +1,5 @@
 <#
-ALL EYES X — unified Windows 10 Pro development launcher.
+ALL EYES X — unified Windows development launcher.
 Starts Caddy, Flask, Vite and the local client agent with separate logs.
 Components remain runnable individually.
 #>
@@ -62,7 +62,7 @@ Write-Host "Logs: $LogDir"
 
 # Verify upstreams before advertising Caddy/Serve. A process can start and then
 # immediately exit (missing eventlet, missing npm dependencies, port conflict).
-Start-AexProcess -Name "flask" -FilePath $Python -Arguments "server\app.py" -WorkingDirectory $Root -Port 5000
+Start-AexProcess -Name "flask" -FilePath $Python -Arguments "-u server\app.py" -WorkingDirectory $Root -Port 5000
 Wait-AexPort -Name "flask" -Port 5000
 Start-AexProcess -Name "vite" -FilePath $Npm -Arguments "run dev -- --host 0.0.0.0" -WorkingDirectory $Root -Port 5173
 Wait-AexPort -Name "vite" -Port 5173
@@ -73,7 +73,7 @@ if (-not $NoCaddy) {
 }
 
 if (-not $NoClient) {
-  Start-AexProcess -Name "client" -FilePath $Python -Arguments "client\client.py $ServerUrl" -WorkingDirectory $Root -Port 0
+  Start-AexProcess -Name "client" -FilePath $Python -Arguments "-u client\client.py `"$ServerUrl`"" -WorkingDirectory $Root -Port 0
 }
 
 # ---------------------------------------------------------------------------
@@ -107,4 +107,8 @@ if ($Serve) {
 } else {
   Write-Host "Remote access:    re-run with -Serve to publish https://<machine>.<tailnet>.ts.net" -ForegroundColor Cyan
 }
-Write-Host "Use logs\*.log to inspect every activity printed by app.py/client.py." -ForegroundColor Cyan
+Write-Host "Each component runs separately; its output is redirected to logs, not this window." -ForegroundColor Cyan
+Write-Host "Follow backend: Get-Content -Path .\logs\flask.out.log -Wait" -ForegroundColor Cyan
+Write-Host "Follow client:  Get-Content -Path .\logs\client.out.log -Wait" -ForegroundColor Cyan
+Write-Host "Follow Vite:    Get-Content -Path .\logs\vite.out.log -Wait" -ForegroundColor Cyan
+Write-Host "Also inspect corresponding *.err.log files for errors." -ForegroundColor Cyan

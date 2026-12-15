@@ -7,6 +7,9 @@ import tailwindcss from '@tailwindcss/vite';
 // https://vitejs.dev/config/
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  // Vite clears an interactive terminal on rebuild; redirected log files cannot
+  // be cleared like a terminal, so launcher output remains available for diagnosis.
+  clearScreen: true,
 
   server: {
     host: true,

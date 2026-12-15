@@ -3595,6 +3595,16 @@ def api_heartbeat():
             dev['os_version'] = data['os_version']
         if data.get('hostname') and dev.get('hostname') in (None, '', 'Unknown'):
             dev['hostname'] = data['hostname']
+        # The agent may complete optional network/location lookups after its
+        # initial registration. Older agents omit these fields unchanged.
+        for field in ('public_ip', 'country', 'city'):
+            value = data.get(field)
+            if isinstance(value, str) and value and value not in ('Unknown', '0.0.0.0'):
+                dev[field] = value[:255]
+        for field, lower, upper in (('latitude', -90, 90), ('longitude', -180, 180)):
+            value = data.get(field)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and lower <= value <= upper:
+                dev[field] = value
         save_device_to_db(dev)
         persist_telemetry(device_id, data)
         activity('HEARTBEAT', device_id=device_id[:8], host=connected_devices[device_id].get('hostname'), cpu=data.get('cpu'), ram=data.get('ram'), tasks=len(pending_tasks_queue.get(device_id, [])))
@@ -7374,8 +7384,10 @@ if __name__ == '__main__':
     ║        Device detail endpoints available      ║
     ║        Hardware inventory store active        ║
     ║                                              ║
-    ║     Dashboard: http://100.70.239.62:5173               ║
-    ║     Login:     admin / FRED123               ║
+    ║     Local dashboard: http://127.0.0.1:8080   ║
+    ║     Vite (if running): http://127.0.0.1:5173 ║
+    ║     Remote URL: verify Tailscale Serve status ║
+    ║     Credentials: use configured environment  ║
     ║                                              ║
     ╚══════════════════════════════════════════════╝
     """)
