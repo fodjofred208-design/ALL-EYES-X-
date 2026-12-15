@@ -1,12 +1,14 @@
 <#
 ALL EYES X — unified Windows development launcher.
-Starts Caddy, Flask, Vite and the local client agent with separate logs.
+Starts Flask, Caddy and the local agent with separate logs. Development mode
+starts Vite; -Stable uses a built dashboard and skips Vite.
 Components remain runnable individually.
 #>
 param(
   [switch]$NoCaddy,
   [switch]$NoClient,
   [switch]$Serve,
+  [switch]$Stable,
   [string]$Python = "python",
   [string]$Npm = "npm.cmd",
   [string]$Caddy = "caddy.exe",
@@ -55,20 +57,53 @@ function Start-AexProcess([string]$Name, [string]$FilePath, [string]$Arguments, 
 }
 
 Write-Host "=============================================" -ForegroundColor Green
-Write-Host " ALL EYES X — Development Launcher" -ForegroundColor Green
+Write-Host " ALL EYES X — Launcher" -ForegroundColor Green
 Write-Host "=============================================" -ForegroundColor Green
 Write-Host "Root: $Root"
 Write-Host "Logs: $LogDir"
+
+# Stable mode must not silently reuse an existing Caddy with development routes.
+# Identify and stop an existing port owner manually; never terminate it here.
+if ($Stable) {
+  $Index = Join-Path $Root "dist\index.html"
+  if (-not (Test-Path $Index)) {
+    throw "Stable mode needs a built dashboard. Run npm ci and npm run build from the project root first."
+  }
+  # Check the bundles referenced by this exact index, not just any old JS file.
+  $IndexHtml = Get-Content -Path $Index -Raw
+  $AssetMatches = [regex]::Matches($IndexHtml, '/assets/[^"\s?]+\.(?:js|css)')
+  if (-not ($AssetMatches | Where-Object { $_.Value.EndsWith('.js') })) {
+    throw "The built dashboard has no referenced JavaScript bundle. Run npm run build."
+  }
+  foreach ($Asset in $AssetMatches) {
+    if (-not (Test-Path (Join-Path $Root ($Asset.Value.TrimStart('/'))))) {
+      throw "Missing dashboard asset $($Asset.Value). Run npm run build."
+    }
+  }
+  if (-not $NoCaddy -and (Test-Port 8080)) {
+    throw "Port 8080 is already in use. Identify and stop its owner before starting -Stable, so the correct Caddy config is loaded."
+  }
+  if (Test-Port 5000) {
+    throw "Port 5000 is already in use. Identify and stop its owner before starting -Stable, so the intended backend is loaded."
+  }
+  Write-Host "[MODE] Stable: Flask serves built React; Vite is not started." -ForegroundColor Cyan
+  Write-Host "[MODE] Rebuild with npm run build after frontend changes." -ForegroundColor Yellow
+} else {
+  Write-Host "[MODE] Development: Vite serves the React frontend." -ForegroundColor Cyan
+}
 
 # Verify upstreams before advertising Caddy/Serve. A process can start and then
 # immediately exit (missing eventlet, missing npm dependencies, port conflict).
 Start-AexProcess -Name "flask" -FilePath $Python -Arguments "-u server\app.py" -WorkingDirectory $Root -Port 5000
 Wait-AexPort -Name "flask" -Port 5000
-Start-AexProcess -Name "vite" -FilePath $Npm -Arguments "run dev -- --host 0.0.0.0" -WorkingDirectory $Root -Port 5173
-Wait-AexPort -Name "vite" -Port 5173
+if (-not $Stable) {
+  Start-AexProcess -Name "vite" -FilePath $Npm -Arguments "run dev -- --host 0.0.0.0" -WorkingDirectory $Root -Port 5173
+  Wait-AexPort -Name "vite" -Port 5173
+}
 
 if (-not $NoCaddy) {
-  Start-AexProcess -Name "caddy" -FilePath $Caddy -Arguments "run --config `"$Root\caddy\caddyfile`"" -WorkingDirectory $Root -Port 8080
+  $CaddyConfig = if ($Stable) { Join-Path $Root "caddy\caddyfile.stable" } else { Join-Path $Root "caddy\caddyfile" }
+  Start-AexProcess -Name "caddy" -FilePath $Caddy -Arguments "run --config `"$CaddyConfig`"" -WorkingDirectory $Root -Port 8080
   Wait-AexPort -Name "caddy" -Port 8080
 }
 
@@ -98,8 +133,8 @@ if ($Serve) {
 }
 
 Write-Host ""
-Write-Host "Open locally:     http://127.0.0.1:8080" -ForegroundColor Cyan
-Write-Host "Vite direct:      http://127.0.0.1:5173" -ForegroundColor Cyan
+if (-not $NoCaddy) { Write-Host "Open locally:     http://127.0.0.1:8080" -ForegroundColor Cyan }
+if (-not $Stable) { Write-Host "Vite direct:      http://127.0.0.1:5173" -ForegroundColor Cyan }
 Write-Host "Flask API:        http://127.0.0.1:5000" -ForegroundColor Cyan
 if ($Serve) {
   Write-Host "Requested URL:    https://all-eyes-x-server.bittern-adelie.ts.net/" -ForegroundColor Cyan
@@ -110,5 +145,5 @@ if ($Serve) {
 Write-Host "Each component runs separately; its output is redirected to logs, not this window." -ForegroundColor Cyan
 Write-Host "Follow backend: Get-Content -Path .\logs\flask.out.log -Wait" -ForegroundColor Cyan
 Write-Host "Follow client:  Get-Content -Path .\logs\client.out.log -Wait" -ForegroundColor Cyan
-Write-Host "Follow Vite:    Get-Content -Path .\logs\vite.out.log -Wait" -ForegroundColor Cyan
+if (-not $Stable) { Write-Host "Follow Vite:    Get-Content -Path .\logs\vite.out.log -Wait" -ForegroundColor Cyan }
 Write-Host "Also inspect corresponding *.err.log files for errors." -ForegroundColor Cyan

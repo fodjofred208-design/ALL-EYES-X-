@@ -1,0 +1,8 @@
+# Optional stable-use mode. The existing development Caddyfile is unchanged.
+# Flask serves the built React SPA, API, agent downloads and Socket.IO.
+# Caddy forwards WebSocket upgrades automatically. TLS is provided by
+# Tailscale Serve only when separately configured and verified.
+:8080 {
+	encode gzip
+	reverse_proxy 127.0.0.1:5000
+}
