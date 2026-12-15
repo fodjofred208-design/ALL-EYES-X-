@@ -942,7 +942,7 @@ def collect_hardware_inventory():
         'network_interfaces': collect_network_info(),
         'peripherals': get_peripherals_info(),
         'hardware': collect_hardware_info(),
-        'timestamp': datetime.datetime.utcnow().isoformat(),
+        'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
     return inventory
 
@@ -956,7 +956,7 @@ def collect_software_inventory():
     return {
         'installed_apps': collect_installed_apps(),
         'user_files': collect_user_files(),
-        'timestamp': datetime.datetime.utcnow().isoformat(),
+        'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
 
 

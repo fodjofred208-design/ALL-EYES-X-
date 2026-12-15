@@ -916,7 +916,16 @@ def detect_hardware_drift(device_id, resolved):
             old_value = row['v']
             if old_value in (None, '', 0, 0.0):
                 continue  # never recorded before - discovery, not drift
-            if str(old_value) != str(new_value):
+            # SQLite may return a REAL as 16.0 when the agent sent 16.
+            # Compare numeric inventory fields numerically to avoid false alerts.
+            if key in ('memory_info.total_gb', 'memory_info.slots_used', 'processor_info.core_count'):
+                try:
+                    same_value = float(old_value) == float(new_value)
+                except (TypeError, ValueError, OverflowError):
+                    same_value = str(old_value) == str(new_value)
+            else:
+                same_value = str(old_value) == str(new_value)
+            if not same_value:
                 changes.append((label, str(old_value), str(new_value)))
     finally:
         conn.close()
@@ -996,64 +1005,66 @@ def _device_os_name(device_info):
 
 def save_device_to_db(device_info):
     conn = get_db()
-    existing = conn.execute("SELECT id FROM devices WHERE id=?", (device_info['id'],)).fetchone()
-    if existing:
-        conn.execute("""
-            UPDATE devices SET
-                hostname=?, ip=?, os_name=?, os_version=?, cpu=?,
-                ram=?, ram_total=?, architecture=?, mac=?,
-                public_ip=?, country=?, city=?, latitude=?,
-                longitude=?, status=?, last_seen=?, deleted=0
-            WHERE id=?
-        """, (
-            device_info.get('hostname', 'Unknown'),
-            device_info.get('ip', '0.0.0.0'),
-            _device_os_name(device_info),
-            device_info.get('os_version', ''),
-            device_info.get('cpu', 'Unknown'),
-            device_info.get('ram', 'Unknown'),
-            device_info.get('ram_total', 0),
-            device_info.get('architecture', ''),
-            device_info.get('mac', '00:00:00:00:00:00'),
-            device_info.get('public_ip', ''),
-            device_info.get('country', 'Unknown'),
-            device_info.get('city', 'Unknown'),
-            device_info.get('latitude', 0.0),
-            device_info.get('longitude', 0.0),
-            device_info.get('status', 'online'),
-            device_info.get('last_seen', datetime.now().isoformat()),
-            device_info['id']
-        ))
-    else:
-        conn.execute("""
-            INSERT INTO devices (
-                id, hostname, ip, os_name, os_version, cpu,
-                ram, ram_total, architecture, mac, public_ip,
-                country, city, latitude, longitude, status,
-                last_seen, registered_at, connected
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
-        """, (
-            device_info.get('id'),
-            device_info.get('hostname', 'Unknown'),
-            device_info.get('ip', '0.0.0.0'),
-            _device_os_name(device_info),
-            device_info.get('os_version', ''),
-            device_info.get('cpu', 'Unknown'),
-            device_info.get('ram', 'Unknown'),
-            device_info.get('ram_total', 0),
-            device_info.get('architecture', ''),
-            device_info.get('mac', '00:00:00:00:00:00'),
-            device_info.get('public_ip', ''),
-            device_info.get('country', 'Unknown'),
-            device_info.get('city', 'Unknown'),
-            device_info.get('latitude', 0.0),
-            device_info.get('longitude', 0.0),
-            device_info.get('status', 'online'),
-            device_info.get('last_seen', datetime.now().isoformat()),
-            device_info.get('registered_at', datetime.now().isoformat()),
-        ))
-    conn.commit()
-    conn.close()
+    try:
+        existing = conn.execute("SELECT id FROM devices WHERE id=?", (device_info['id'],)).fetchone()
+        if existing:
+            conn.execute("""
+                UPDATE devices SET
+                    hostname=?, ip=?, os_name=?, os_version=?, cpu=?,
+                    ram=?, ram_total=?, architecture=?, mac=?,
+                    public_ip=?, country=?, city=?, latitude=?,
+                    longitude=?, status=?, last_seen=?, deleted=0
+                WHERE id=?
+            """, (
+                device_info.get('hostname', 'Unknown'),
+                device_info.get('ip', '0.0.0.0'),
+                _device_os_name(device_info),
+                device_info.get('os_version', ''),
+                device_info.get('cpu', 'Unknown'),
+                device_info.get('ram', 'Unknown'),
+                device_info.get('ram_total', 0),
+                device_info.get('architecture', ''),
+                device_info.get('mac', '00:00:00:00:00:00'),
+                device_info.get('public_ip', ''),
+                device_info.get('country', 'Unknown'),
+                device_info.get('city', 'Unknown'),
+                device_info.get('latitude', 0.0),
+                device_info.get('longitude', 0.0),
+                device_info.get('status', 'online'),
+                device_info.get('last_seen', datetime.now().isoformat()),
+                device_info['id']
+            ))
+        else:
+            conn.execute("""
+                INSERT INTO devices (
+                    id, hostname, ip, os_name, os_version, cpu,
+                    ram, ram_total, architecture, mac, public_ip,
+                    country, city, latitude, longitude, status,
+                    last_seen, registered_at, connected
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
+            """, (
+                device_info.get('id'),
+                device_info.get('hostname', 'Unknown'),
+                device_info.get('ip', '0.0.0.0'),
+                _device_os_name(device_info),
+                device_info.get('os_version', ''),
+                device_info.get('cpu', 'Unknown'),
+                device_info.get('ram', 'Unknown'),
+                device_info.get('ram_total', 0),
+                device_info.get('architecture', ''),
+                device_info.get('mac', '00:00:00:00:00:00'),
+                device_info.get('public_ip', ''),
+                device_info.get('country', 'Unknown'),
+                device_info.get('city', 'Unknown'),
+                device_info.get('latitude', 0.0),
+                device_info.get('longitude', 0.0),
+                device_info.get('status', 'online'),
+                device_info.get('last_seen', datetime.now().isoformat()),
+                device_info.get('registered_at', datetime.now().isoformat()),
+            ))
+        conn.commit()
+    finally:
+        conn.close()
 
 def add_alert_to_db(device_id, alert_type, message, notify=True,
                     severity='info', title='', category='system'):
@@ -4293,6 +4304,7 @@ def api_device_software_update(device_id):
     """Store the installed-apps / files / media inventory from the agent."""
     if _device_row(device_id) is None:
         return jsonify({'error': 'Device not found'}), 404
+    conn = None
     try:
         data = request.get_json(force=True) or {}
         apps_block = data.get('installed_apps') or {}
@@ -4316,10 +4328,12 @@ def api_device_software_update(device_id):
             datetime.now().isoformat(),
         ))
         conn.commit()
-        conn.close()
         return jsonify({'success': True, 'device_id': device_id}), 200
     except Exception as e:
         return jsonify({'error': str(e)}), 400
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 @app.route('/api/stream/stats/<device_id>', methods=['GET'])
@@ -4855,6 +4869,7 @@ def api_device_hardware_update(device_id):
     if _device_row(device_id) is None:
         return jsonify({'error': 'Device not found'}), 404
     
+    conn = None
     try:
         data = request.get_json(force=True)
         conn = get_db()
@@ -4881,6 +4896,10 @@ def api_device_hardware_update(device_id):
         hw_data = data.get('hardware', {}) or {}
         cpu_data = data.get('processor', {}) or {}
         mem_data = data.get('memory', {}) or {}
+        # Agents report `slots` as a list; SQLite stores the count, not the list.
+        slots_used = pick(mem_data, 'slots_used', 'slots', default=0)
+        if isinstance(slots_used, list):
+            slots_used = len(slots_used)
         # wmic-derived OS block the agent nests under hardware.os
         hw_os = hw_data.get('os') if isinstance(hw_data.get('os'), dict) else {}
         bios = hw_data.get('bios') if isinstance(hw_data.get('bios'), dict) else {}
@@ -4897,7 +4916,7 @@ def api_device_hardware_update(device_id):
             'hardware_info.bios_vendor': pick(bios, 'manufacturer', 'vendor') or pick(hw_data, 'bios_vendor'),
             'hardware_info.serial_number': pick(system, 'serial') or pick(bios, 'serial') or pick(hw_data, 'serial_number'),
             'memory_info.total_gb': pick(mem_data, 'total_gb', default=0),
-            'memory_info.slots_used': pick(mem_data, 'slots_used', 'slots', default=0),
+            'memory_info.slots_used': slots_used,
             'processor_info.model': pick(cpu_data, 'model', 'name'),
             'processor_info.core_count': pick(cpu_data, 'core_count', 'cores', default=0),
         }
@@ -4967,7 +4986,7 @@ def api_device_hardware_update(device_id):
                 pick(mem_data, 'speed', 'speed_mhz'),
                 pick(mem_data, 'memory_type', 'type'),
                 pick(mem_data, 'usage_percent', default=0.0),
-                pick(mem_data, 'slots_used', 'slots', default=0),
+                slots_used,
             ))
         
         gpu_list = data.get('graphics', [])
@@ -5053,12 +5072,14 @@ def api_device_hardware_update(device_id):
                 ))
         
         conn.commit()
-        conn.close()
         
         return jsonify({'success': True, 'device_id': device_id}), 200
     
     except Exception as e:
         return jsonify({'error': str(e)}), 400
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 # ============================================================
