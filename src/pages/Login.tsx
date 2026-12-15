@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Eye, EyeOff, Lock, User, ShieldCheck, AlertTriangle } from 'lucide-react';
 import NeuralEye from '../components/NeuralEye';
@@ -16,6 +16,13 @@ const Login: React.FC<{ onLogin: () => void }> = ({ onLogin }) => {
   const [isLoading, setIsLoading] = useState(false);
   const [failedAttempts, setFailedAttempts] = useState(0);
   const [securityState, setSecurityState] = useState(false);
+
+  // Vite serves the page itself, so explicitly signal the backend when the
+  // login view appears. The server deduplicates visits and never trusts a
+  // browser-supplied device identity. Failure must not block login.
+  useEffect(() => {
+    void apiFetch('/api/auth/login-visit', { method: 'POST' }).catch(() => {});
+  }, []);
 
   const handleRecovery = async () => {
     setIsLoading(true);

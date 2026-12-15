@@ -14,6 +14,10 @@ Tailnet dashboard: https://all-eyes-x-server.bittern-adelie.ts.net/
 For Windows setup, Tailscale 100.70.239.62, client migration and database recovery,
 see [SERVER_MIGRATION.md](SERVER_MIGRATION.md).
 
+## Dashboard login alerts
+
+The server can log login-page visits and login attempts with carefully labelled source IP information. Approximate public-IP location lookup is optional, and browser MAC addresses and computer names cannot be determined. See [DASHBOARD_ACCESS_ALERTS.md](DASHBOARD_ACCESS_ALERTS.md) for proxy-trust, privacy and security limitations.
+
 ## Optional stable-use mode
 
 To serve the built dashboard through Flask and Caddy without running Vite during normal use, see [STABLE_MODE.md](STABLE_MODE.md). It includes the build, port-conflict, rollback and security instructions. The existing development mode remains available.

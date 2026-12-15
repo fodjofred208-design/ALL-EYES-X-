@@ -32,12 +32,13 @@ import platform
 import shutil
 import sqlite3
 import ipaddress
+import requests
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATABASE_PATH = os.path.join(BASE_DIR, "aeyes_data.db")
 from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
-from collections import defaultdict, deque
+from collections import defaultdict, deque, OrderedDict
 from flask import (
     Flask, render_template, request, jsonify, session,
     redirect, url_for, send_file, Response, send_from_directory
@@ -1537,12 +1538,155 @@ def login_required_for(*methods):
     return wrapper
 
 # ============================================================
+# DASHBOARD LOGIN ALERTS
+# Browser-provided data is untrusted; MAC and hostname cannot be recovered
+# from an ordinary browser request. Logs are not a verified identity.
+# ============================================================
+_alert_lock = threading.Lock()
+_visit_last_seen = OrderedDict()
+_visit_window = deque()
+_geo_last_started = OrderedDict()
+
+
+def _alert_text(value, limit=160):
+    # JSON encoding below also escapes any remaining control characters.
+    return ''.join(ch if ch.isprintable() else ' ' for ch in str(value or ''))[:limit]
+
+
+def _valid_ip(value):
+    try:
+        return str(ipaddress.ip_address(str(value).strip()))
+    except ValueError:
+        return None
+
+
+def _dashboard_alert_context():
+    peer = _valid_ip(request.remote_addr) or 'unavailable'
+    # Treat forwarded data as untrusted unless the operator explicitly lists
+    # this exact proxy IP and has secured the proxy/backend boundary.
+    configured = {x.strip() for x in os.environ.get('AEX_ALERT_TRUSTED_PROXIES', '').split(',') if x.strip()}
+    trusted = peer in configured
+    chain = request.headers.get('X-Forwarded-For', '')[:1024].split(',')
+    forwarded = _valid_ip(chain[-1]) if chain and chain[-1].strip() else None
+    source = forwarded if trusted and forwarded else (peer if peer != 'unavailable' else None)
+    source_kind = 'proxy-reported (verify)' if trusted and forwarded else 'direct-peer'
+    return {
+        'peer_ip': peer,
+        'forwarded_ip_unverified': forwarded if not trusted else None,
+        'source_ip': source or 'unavailable',
+        'source_kind': source_kind,
+        'browser': _alert_text(request.headers.get('User-Agent', 'unavailable')) or 'unavailable',
+        'computer_name': 'unavailable from browser',
+        'mac': 'unavailable from browser',
+        'location': 'pending lookup' if source and _is_public_ip(source) else 'unavailable (non-public or unknown IP)',
+    }
+
+
+def _is_public_ip(value):
+    try:
+        addr = ipaddress.ip_address(value)
+        return addr.is_global and not (addr.is_multicast or addr.is_reserved or addr.is_unspecified or addr.is_loopback or addr.is_link_local)
+    except ValueError:
+        return False
+
+
+def _dashboard_geo_lookup(ip):
+    # Consent: this opt-in feature sends ONLY a public IP to ipapi.co. Do not
+    # follow redirects or try private/reserved IPs; never block the login path.
+    try:
+        with requests.get(f'https://ipapi.co/{ip}/json/', timeout=(2, 3),
+                          allow_redirects=False, stream=True) as response:
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ValueError('lookup did not return HTTP 200')
+            data = bytearray()
+            deadline = time.monotonic() + 8
+            for part in response.iter_content(4096):
+                if time.monotonic() > deadline:
+                    raise TimeoutError('lookup deadline exceeded')
+                data.extend(part)
+                if len(data) > 65536:
+                    raise ValueError('response too large')
+            result = json.loads(data.decode('utf-8'))
+        if not isinstance(result, dict) or result.get('error'):
+            raise ValueError('lookup unavailable')
+        city = _alert_text(result.get('city'), 80)
+        country = _alert_text(result.get('country_name'), 80)
+        location = ', '.join(x for x in (city, country) if x) or 'unavailable'
+        logger.warning('DASHBOARD GEO %s', json.dumps({'source_ip': ip, 'approximate_location': location}, ensure_ascii=True))
+    except Exception:
+        logger.warning('DASHBOARD GEO %s', json.dumps({'source_ip': ip, 'approximate_location': 'unavailable'}, ensure_ascii=True))
+
+
+def _dashboard_alert(kind):
+    info = _dashboard_alert_context()
+    now = time.monotonic()
+    lookup = None
+    with _alert_lock:
+        # A login page may trigger both a Flask route and a browser event, or
+        # refresh repeatedly. Limit visit alerts without suppressing attempts.
+        key = (kind, info['peer_ip'], info['source_ip'])
+        if kind == 'login_page_visit':
+            if now - _visit_last_seen.get(key, -1000) < 30:
+                return
+            while _visit_window and now - _visit_window[0] >= 60:
+                _visit_window.popleft()
+            if len(_visit_window) >= 60:
+                return
+            _visit_window.append(now)
+            _visit_last_seen[key] = now
+            _visit_last_seen.move_to_end(key)
+            while len(_visit_last_seen) > 256:
+                _visit_last_seen.popitem(last=False)
+        ip = info['source_ip']
+        enabled = os.environ.get('AEX_LOGIN_GEOLOOKUP', '1').lower() not in ('0', 'false', 'no', 'off')
+        if enabled and _is_public_ip(ip) and now - _geo_last_started.get(ip, -100000) >= 3600:
+            # Cap how many lookups untrusted visitors can cause per minute.
+            recent = sum(1 for started in _geo_last_started.values() if now - started < 60)
+            if recent < 10:
+                _geo_last_started[ip] = now
+                _geo_last_started.move_to_end(ip)
+                while len(_geo_last_started) > 256:
+                    _geo_last_started.popitem(last=False)
+                lookup = ip
+            else:
+                info['location'] = 'unavailable (lookup rate limited)'
+        elif not enabled:
+            info['location'] = 'unavailable (lookup disabled)'
+        elif _is_public_ip(ip):
+            info['location'] = 'lookup already requested recently; see prior GEO log'
+    logger.warning('DASHBOARD ACCESS %s', json.dumps({'event': kind, **info}, ensure_ascii=True))
+    if lookup:
+        try:
+            socketio.start_background_task(_dashboard_geo_lookup, lookup)
+        except Exception:
+            logger.exception('Could not start dashboard geolocation lookup')
+
+
+def _safe_dashboard_alert(kind):
+    # Alerts must not break authentication when logging or lookups fail.
+    try:
+        _dashboard_alert(kind)
+    except Exception:
+        logger.exception('Dashboard access alert failed')
+
+
+@app.route('/api/auth/login-visit', methods=['POST'])
+def dashboard_login_visit():
+    # Explicit frontend signal for Vite, which serves /login itself. It carries
+    # no client-asserted identity and is not proof a human visited the page.
+    _safe_dashboard_alert('login_page_visit')
+    return jsonify({'success': True}), 200
+
+
+# ============================================================
 # ROUTES: AUTHENTICATION
 # ============================================================
 @app.route('/api/auth/login', methods=['POST'])
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'POST':
+        _safe_dashboard_alert('login_attempt')
         if request.is_json:
             data = request.get_json()
             username = data.get('username', '')
@@ -1555,6 +1699,7 @@ def login():
         locked_attempts = count_recent_failed_auth(username, ip, minutes=AUTH_LOCK_WINDOW_MINUTES)
         unlocked = security_unlock_until.get(ip, 0) > time.time()
         if locked_attempts >= AUTH_LOCK_THRESHOLD and not unlocked:
+            _safe_dashboard_alert('login_blocked')
             record_auth_attempt(username, False, ip)
             audit_event(username, '', 'login_blocked', 'locked', f'ip={ip}; attempts={locked_attempts}')
             activity('AUTH LOCKDOWN ACTIVE', username=username, ip=ip, attempts=locked_attempts)
@@ -1570,6 +1715,7 @@ def login():
             return serve_spa()
 
         if username == ADMIN_USER and password == ADMIN_PASS:
+            _safe_dashboard_alert('login_success')
             session['user'] = username
             session['login_time'] = datetime.now().isoformat()
             record_auth_attempt(username, True, ip)
@@ -1580,6 +1726,7 @@ def login():
                 return jsonify({'success': True, 'redirect': '/'})
             return redirect(url_for('loading'))
 
+        _safe_dashboard_alert('login_failed')
         record_auth_attempt(username, False, ip)
         attempts = count_recent_failed_auth(username, ip, minutes=AUTH_LOCK_WINDOW_MINUTES)
         audit_event(username, '', 'login', 'failed', f'ip={ip}; attempts={attempts}')
@@ -1598,6 +1745,7 @@ def login():
             }), 401
         return serve_spa()
 
+    _safe_dashboard_alert('login_page_visit')
     return serve_spa()
 
 
