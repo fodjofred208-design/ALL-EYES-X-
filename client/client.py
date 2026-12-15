@@ -20,6 +20,7 @@ import os
 import sys
 import json
 import csv
+import queue
 import time
 import uuid
 import socket
@@ -2880,6 +2881,11 @@ def capture_screenshot():
             else:
                 img_to_encode = Image.frombuffer('RGB', (current_w, current_h), img_array.tobytes())
             
+            # Every consumer must receive a complete image. The HTTP snapshot
+            # and Touch Monitor cannot reconstruct a standalone dirty rectangle.
+            if not send_full:
+                send_full = True
+                img_to_encode = Image.frombuffer('RGB', (current_w, current_h), img_array.tobytes())
             _prev_frame_array = img_array.copy()
             _frame_width, _frame_height = current_w, current_h
             if send_full:
@@ -3250,6 +3256,13 @@ def handle_touch_event(event_data):
         event_type = event_data.get('event', '')
         x = event_data.get('x', 0)
         y = event_data.get('y', 0)
+        # Browser coordinates refer to the captured image, which may have been
+        # scaled down from a high-resolution physical display.
+        width, height = event_data.get('width'), event_data.get('height')
+        if isinstance(width, (int, float)) and isinstance(height, (int, float)) and width > 0 and height > 0:
+            screen = pyautogui.size()
+            x = max(0, min(screen.width - 1, round(float(x) * screen.width / width)))
+            y = max(0, min(screen.height - 1, round(float(y) * screen.height / height)))
         
         if event_type == 'down':
             pyautogui.moveTo(x, y)
@@ -3416,6 +3429,16 @@ class ALLEYESXClient:
         self._network_location = None
         self._network_location_thread = None
         self._server_process_id = None
+        # Long-running scans and commands must not stall heartbeat or screen capture.
+        # Only the main thread uses the pooled HTTP control connection.
+        self._task_queue = queue.Queue()
+        self._task_results = queue.Queue()
+        self._task_worker = None
+        self._task_retry_after = 0.0
+        self._inventory_queue = queue.Queue()
+        self._inventory_results = queue.Queue()
+        self._inventory_pending = set()
+        self._inventory_worker = None
 
     def _select_server(self, alternate_only=False):
         """Use app-level probes; never switch an established agent to another process."""
@@ -3494,18 +3517,9 @@ class ALLEYESXClient:
                 print(f"[+] IP: {sys_info['ip']}")
                 print(f"[+] Server: {SERVER_URL}")
 
-                # === NOW SEND FULL HARDWARE INVENTORY ===
-                print("[*] Collecting hardware inventory...")
-                inventory = collect_hardware_inventory()
-                print(f"[*] Sending hardware inventory ({sum(len(v) if isinstance(v, list) else 1 for v in inventory.values())} items)...")
-                
-                hw_result = api_request(f'/api/device/{self.device_id}/hardware', inventory)
-                if hw_result.get('success'):
-                    self.last_hardware_report_time = time.time()
-                    print("[+] Hardware inventory submitted successfully")
-                else:
-                    print(f"[-] Hardware submission result: {hw_result}")
-                
+                # Schedule collection without holding up the first heartbeat.
+                self.last_hardware_report_time = 0
+                self.send_hardware_inventory()
                 return True
             
             wait = min(5 * attempt, 60)
@@ -3652,85 +3666,118 @@ class ALLEYESXClient:
             self.show_user_notice(task.get('message', ''))
             return
 
-        if task_type == 'nmap_scan':
-            scan_type = task.get('scan_type', 'top_ports')
-            target = task.get('target', '')
-            print(f"[*] Running authorized Nmap scan: {scan_type} {target}")
-            result = run_nmap_scan(scan_type, target)
-            api_request('/api/security/nmap/result', {
-                'device_id': self.device_id,
-                'scan_id': task_id,
-                'success': result['success'],
-                'result': result.get('result', ''),
-                'parsed': result.get('parsed', {}),
-                'error': result.get('error', ''),
-            })
-            print(f"[+] Nmap result sent ({'success' if result['success'] else 'failed'})")
-            return
+        if task_type in ('nmap_scan', 'command'):
+            self._task_queue.put(dict(task))
+            if self._task_worker is None or not self._task_worker.is_alive():
+                self._task_worker = threading.Thread(target=self._run_task_queue, daemon=True)
+                self._task_worker.start()
+            print(f"[*] Queued {task_type} {task_id[:8]} for background execution")
 
-        if task_type == 'command':
-            command = task.get('command', '')
-            print(f"[*] Executing command: {command[:50]}...")
-            result = execute_command(command)
-            api_request('/api/command/result', {
-                'device_id': self.device_id,
-                'command_id': task_id,
-                'result': result['result'],
-                'success': result['success']
-            })
-            print(f"[+] Command result sent ({len(result['result'])} bytes)")
+    def _run_task_queue(self):
+        while self.running:
+            try:
+                task = self._task_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                task_id = task.get('id', '')
+                if task.get('type') == 'nmap_scan':
+                    result = run_nmap_scan(task.get('scan_type', 'top_ports'), task.get('target', ''))
+                    payload = {'device_id': self.device_id, 'scan_id': task_id,
+                               'success': result['success'], 'result': result.get('result', ''),
+                               'parsed': result.get('parsed', {}), 'error': result.get('error', '')}
+                    endpoint = '/api/security/nmap/result'
+                else:
+                    result = execute_command(task.get('command', ''))
+                    payload = {'device_id': self.device_id, 'command_id': task_id,
+                               'success': result['success'], 'result': result.get('result', '')}
+                    endpoint = '/api/command/result'
+                self._task_results.put((endpoint, payload))
+            except Exception as exc:
+                if task.get('type') == 'nmap_scan':
+                    self._task_results.put(('/api/security/nmap/result', {
+                        'device_id': self.device_id, 'scan_id': task.get('id', ''),
+                        'success': False, 'result': '', 'parsed': {}, 'error': str(exc)}))
+                else:
+                    self._task_results.put(('/api/command/result', {
+                        'device_id': self.device_id, 'command_id': task.get('id', ''),
+                        'success': False, 'result': str(exc)}))
+            finally:
+                self._task_queue.task_done()
+
+    def send_task_results(self):
+        # Do not lose a completed result on a temporary network failure.
+        if time.time() < self._task_retry_after:
+            return
+        try:
+            endpoint, payload = self._task_results.get_nowait()
+        except queue.Empty:
+            return
+        result = api_request(endpoint, payload)
+        if not result.get('success'):
+            self._task_retry_after = time.time() + 5
+            self._task_results.put((endpoint, payload))
+            print(f"[-] Task result not acknowledged: {result.get('error', 'unknown')}")
+        else:
+            print(f"[+] Task result acknowledged ({endpoint})")
+        self._task_results.task_done()
+
+    def _schedule_inventory(self, kind):
+        if kind in self._inventory_pending:
+            return
+        self._inventory_pending.add(kind)
+        self._inventory_queue.put(kind)
+        if self._inventory_worker is None or not self._inventory_worker.is_alive():
+            self._inventory_worker = threading.Thread(target=self._run_inventory_queue, daemon=True)
+            self._inventory_worker.start()
+        print(f"[*] Collecting {kind} inventory in background")
+
+    def _run_inventory_queue(self):
+        while self.running:
+            try:
+                kind = self._inventory_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                collector = collect_hardware_inventory if kind == 'hardware' else collect_software_inventory
+                self._inventory_results.put((kind, collector(), None))
+            except Exception as exc:
+                self._inventory_results.put((kind, None, str(exc)))
+            finally:
+                self._inventory_queue.task_done()
+
+    def _send_inventory_results(self):
+        try:
+            kind, payload, error = self._inventory_results.get_nowait()
+        except queue.Empty:
+            return
+        self._inventory_pending.discard(kind)
+        if error:
+            result = {'error': error}
+        else:
+            result = api_request(f'/api/device/{self.device_id}/{kind}', payload)
+        if result.get('success'):
+            print(f"[+] {kind.capitalize()} inventory submitted")
+        else:
+            print(f"[-] {kind.capitalize()} inventory failed: {result.get('error', 'unknown')}; retrying in 30s")
+            # Retry sooner than the normal 5–10 minute refresh interval.
+            if kind == 'hardware':
+                self.last_hardware_report_time = time.time() - HARDWARE_REPORT_INTERVAL + 30
+            else:
+                self.last_software_report_time = time.time() - SOFTWARE_REPORT_INTERVAL + 30
+        self._inventory_results.task_done()
 
     def send_hardware_inventory(self):
-        """Re-submit the FULL hardware inventory on an interval.
-
-        Previously this only sent processor + memory, so the Device Detail page
-        kept showing N/A for OS edition, GPU, storage, network interfaces and
-        peripherals even though the agent could read all of them. Sending the
-        whole inventory every HARDWARE_REPORT_INTERVAL seconds fills those
-        panels with real values and keeps live usage fresh.
-        """
         now = time.time()
-        if now - self.last_hardware_report_time < HARDWARE_REPORT_INTERVAL:
-            return
-        self.last_hardware_report_time = now
-
-        try:
-            update = collect_hardware_inventory()
-        except Exception as e:
-            print(f"[-] Hardware inventory collection failed: {e}")
-            return
-
-        result = api_request(f'/api/device/{self.device_id}/hardware', update)
-        if result.get('success'):
-            proc = update.get('processor') or {}
-            mem = update.get('memory') or {}
-            print(
-                "[*] Hardware inventory refreshed "
-                f"(CPU {proc.get('usage_percent', '?')}%, RAM {mem.get('usage_percent', '?')}%, "
-                f"gpu={len(update.get('graphics') or [])}, disks={len(update.get('storage') or [])}, "
-                f"nics={len(update.get('network_interfaces') or [])})"
-            )
-        else:
-            print(f"[-] Hardware inventory rejected: {result.get('error', 'unknown')}")
+        if now - self.last_hardware_report_time >= HARDWARE_REPORT_INTERVAL:
+            self.last_hardware_report_time = now
+            self._schedule_inventory('hardware')
 
     def send_software_inventory(self):
-        """Upload apps/files/media on a slow interval (default 10 minutes)."""
         now = time.time()
-        if now - self.last_software_report_time < SOFTWARE_REPORT_INTERVAL:
-            return
-        self.last_software_report_time = now
-        try:
-            payload = collect_software_inventory()
-        except Exception as e:
-            print(f"[-] Software inventory collection failed: {e}")
-            return
-        result = api_request(f'/api/device/{self.device_id}/software', payload)
-        if result.get('success'):
-            apps = (payload.get('installed_apps') or {}).get('count', 0)
-            files = len((payload.get('user_files') or {}).get('files', []))
-            print(f"[*] Software inventory refreshed ({apps} apps, {files} files)")
-        else:
-            print(f"[-] Software inventory rejected: {result.get('error', 'unknown')}")
+        if now - self.last_software_report_time >= SOFTWARE_REPORT_INTERVAL:
+            self.last_software_report_time = now
+            self._schedule_inventory('software')
 
     def send_network_flows(self):
         """Report the current connection table. Snapshot semantics: the server
@@ -3905,12 +3952,14 @@ class ALLEYESXClient:
                 
                 self.heartbeat()
                 self.poll_touch_events()
+                self.send_task_results()
                 # Count acknowledged frames, not loop iterations. Disabled
                 # cameras and failed/unchanged captures must not display FPS.
                 screenshot_counter += int(self.send_screenshot())
                 webcam_counter += int(self.send_webcam())
                 self.send_hardware_inventory()
                 self.send_software_inventory()
+                self._send_inventory_results()
                 self.send_network_flows()
                 self.send_network_links()
                 self.send_log_events()

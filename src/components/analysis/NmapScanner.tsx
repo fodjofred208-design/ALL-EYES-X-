@@ -7,9 +7,7 @@ import { apiFetch, API_BASE } from '../../utils/api';
 /**
  * Authorized Nmap scanner.
  *
- * Moved here from the Security page: nmap is an investigative network-exposure
- * tool, so it belongs in Analysis -> Port Analysis rather than sitting beside
- * security posture scores. The component is self-contained and uses the same
+ * Shared by Security and Analysis -> Port Analysis. The component uses the same
  * /api/security/nmap/* service and scan history as before - nothing was
  * reimplemented, only relocated.
  *
@@ -65,7 +63,7 @@ const NmapScanner = () => {
   }, [socket, fetchNmapScans]);
 
   const startNmapScan = async () => {
-    const deviceId = nmapDeviceId || devices[0]?.id || '';
+    const deviceId = nmapDeviceId;
     if (!deviceId) {
       setNmapMessage('Select a device first.');
       return;

@@ -19,7 +19,9 @@ const TouchMonitor = () => {
   const [remoteScreen, setRemoteScreen] = useState<string | null>(null);
   const [cursorPos, setCursorPos] = useState({ x: 0, y: 0 });
   const canvasRef = useRef<HTMLDivElement>(null);
+  const imageRef = useRef<HTMLImageElement>(null);
   const inFlightRef = useRef(false);
+  const inputQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [zoom, setZoom] = useState(1);
   const [controlSession, setControlSession] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
@@ -66,21 +68,25 @@ const TouchMonitor = () => {
   // ten times a second from a machine nobody is looking at.
   usePolling(pollScreen, 100, isMirroring && !!selectedDevice && !isConnected);
 
-  // Get canvas-relative coordinates scaled to the remote screen
+  // Map the actual displayed image (including object-contain letterboxing and
+  // zoom) to its captured pixel dimensions, not a guessed 1920x1080 display.
   const getScaledCoords = useCallback((clientX: number, clientY: number) => {
-    const canvas = canvasRef.current;
-    if (!canvas || !selectedDevice) return { x: 0, y: 0 };
-
-    const rect = canvas.getBoundingClientRect();
-    const relX = clientX - rect.left;
-    const relY = clientY - rect.top;
-
-    // Scale from canvas display size to virtual resolution
-    const scaleX = (deviceType === 'phone' ? 360 : 1920) / rect.width;
-    const scaleY = (deviceType === 'phone' ? 640 : 1080) / rect.height;
-
-    return { x: Math.round(relX * scaleX), y: Math.round(relY * scaleY) };
-  }, [selectedDevice, deviceType]);
+    const image = imageRef.current;
+    if (!image || !image.naturalWidth || !image.naturalHeight) return null;
+    const rect = image.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const scale = Math.min(rect.width / image.naturalWidth, rect.height / image.naturalHeight);
+    const width = image.naturalWidth * scale;
+    const height = image.naturalHeight * scale;
+    const left = rect.left + (rect.width - width) / 2;
+    const top = rect.top + (rect.height - height) / 2;
+    return {
+      x: Math.max(0, Math.min(image.naturalWidth - 1, Math.round((clientX - left) / scale))),
+      y: Math.max(0, Math.min(image.naturalHeight - 1, Math.round((clientY - top) / scale))),
+      width: image.naturalWidth,
+      height: image.naturalHeight,
+    };
+  }, []);
 
   // Send touch/click event to the remote client
   const sendTouchEvent = useCallback((
@@ -88,9 +94,10 @@ const TouchMonitor = () => {
     clientX: number,
     clientY: number
   ) => {
-    if (!selectedDevice || !isMirroring) return;
+    if (!selectedDevice || !isMirroring || !controlSession) return;
 
     const coords = getScaledCoords(clientX, clientY);
+    if (!coords) return;
     setCursorPos(coords);
 
     const payload = {
@@ -98,27 +105,28 @@ const TouchMonitor = () => {
       event: eventType,
       x: coords.x,
       y: coords.y,
-      width: deviceType === 'phone' ? 360 : 1920,
-      height: deviceType === 'phone' ? 640 : 1080,
+      width: coords.width,
+      height: coords.height,
     };
 
-    if (socket && isConnected) {
-      socket.emit('touch_event', payload);
-    } else {
-      fetch(`${API_BASE}/api/touch`, {
+    // The socket may have connected before login and therefore carry an old
+    // session snapshot. HTTP uses the current authenticated browser cookie.
+    inputQueueRef.current = inputQueueRef.current.then(async () => {
+      const res = await fetch(`${API_BASE}/api/touch`, {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-      }).catch(() => {});
-    }
+      });
+      if (!res.ok) console.warn(`[Touch] Input rejected: HTTP ${res.status}`);
+    }).catch(err => console.warn('[Touch] Input could not be sent:', err));
 
     if (eventType === 'down' || eventType === 'move') {
       setTouchPoint({ x: coords.x, y: coords.y, isDown: eventType === 'down' });
     } else {
       setTouchPoint(null);
     }
-  }, [selectedDevice, socket, isConnected, isMirroring, getScaledCoords, deviceType]);
+  }, [selectedDevice, isMirroring, controlSession, getScaledCoords]);
 
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     if (!isMirroring || !selectedDevice) return;
@@ -128,7 +136,8 @@ const TouchMonitor = () => {
 
   const handleMouseMove = useCallback((e: React.MouseEvent) => {
     if (!isMirroring || !selectedDevice) return;
-    setCursorPos(getScaledCoords(e.clientX, e.clientY));
+    const coords = getScaledCoords(e.clientX, e.clientY);
+    if (coords) setCursorPos(coords);
     if (isDragging) sendTouchEvent('move', e.clientX, e.clientY);
   }, [isMirroring, isDragging, selectedDevice, sendTouchEvent, getScaledCoords]);
 
@@ -171,7 +180,7 @@ const TouchMonitor = () => {
       const data = await res.json();
       if (res.ok && data.success) {
         setControlSession(data.session_id);
-        setNotice(`Control taken. ${selectedDevice.hostname} was notified.`);
+        setNotice(`Control session started; notice queued for ${selectedDevice.hostname}.`);
       } else {
         setNotice(data.error || 'Takeover failed');
         setControlSession(null);
@@ -213,7 +222,7 @@ const TouchMonitor = () => {
           </h1>
           <div className="aeyes-divider mt-2 w-56 md:w-80" />
           <p className="text-slate-400 font-rajdhani text-xs tracking-widest mt-1 uppercase">
-            Full Remote Control — See the screen, click anywhere, drag, scroll
+            Remote screen and mouse — connect, then take control to click or drag
           </p>
         </div>
 
@@ -222,6 +231,7 @@ const TouchMonitor = () => {
             className="bg-black/40 border border-green-500/30 text-green-400 px-3 py-1.5 rounded-xl text-xs font-orbitron"
             value={selectedDevice?.id || ''}
             onChange={(e) => {
+              if (controlSession) void releaseControl();
               if (isMirroring) { setIsMirroring(false); setRemoteScreen(null); setTouchPoint(null); }
               setSelectedDeviceId(e.target.value || null);
             }}
@@ -293,7 +303,8 @@ const TouchMonitor = () => {
               {onlineDevices.map(device => (
                 <button key={device.id}
                   onClick={() => {
-                    if (isMirroring) { setIsMirroring(false); setRemoteScreen(null); setTouchPoint(null); }
+                    if (controlSession) void releaseControl();
+              if (isMirroring) { setIsMirroring(false); setRemoteScreen(null); setTouchPoint(null); }
                     setSelectedDeviceId(device.id);
                   }}
                   className={`w-full p-3 rounded-xl text-left transition-all border ${
@@ -353,6 +364,7 @@ const TouchMonitor = () => {
                     /* REAL remote screen — zoom is applied visually only, so the
                        coordinate mapping sent to the agent stays unchanged. */
                     <img
+                      ref={imageRef}
                       src={remoteScreen}
                       alt="Remote screen"
                       className="w-full h-full object-contain select-none"
@@ -369,7 +381,7 @@ const TouchMonitor = () => {
                       <div className="text-center">
                         <Monitor size={48} className="text-slate-800 mx-auto mb-3" />
                         <p className="text-[9px] font-orbitron text-slate-700 uppercase tracking-widest">{selectedDevice.hostname}</p>
-                        <p className="text-[8px] text-slate-800 mt-1">Click CONNECT to see and control</p>
+                        <p className="text-[8px] text-slate-800 mt-1">Click CONNECT to view; TAKE CONTROL to use mouse</p>
                       </div>
                     </div>
                   )}

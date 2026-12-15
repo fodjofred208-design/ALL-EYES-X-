@@ -207,7 +207,9 @@ print("=" * 60)
 
 app.config["SECRET_KEY"] = SECRET_KEY
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024 * 1024  # 2GB
-app.config["UPLOAD_FOLDER"] = "transfers"
+# Use one absolute path for both file.save() and Flask send_file(), which
+# otherwise resolve relative paths against different working directories.
+app.config["UPLOAD_FOLDER"] = os.path.abspath("transfers")
 
 # ============================================================
 # CORS CONFIGURATION

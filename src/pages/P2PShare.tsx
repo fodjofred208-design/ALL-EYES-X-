@@ -45,7 +45,7 @@ const P2PShare = () => {
     if (!socket) return;
 
     const handleTransferUpdate = (data: { transfer_id: string; filename: string; size: number; target_device: string }) => {
-      setStatusMessage(`Received: ${data.filename}`);
+      setStatusMessage(`Stored on server: ${data.filename}`);
       fetchTransfers();
       setTimeout(() => setStatusMessage(''), 3000);
     };
@@ -82,7 +82,7 @@ const P2PShare = () => {
 
   const refreshHistoryDisplay = () => {
     setHistoryHidden(false);
-    setTimeout(fetchTransfers, 0);
+    // Polling resumes after the state update; the previous callback was closed over hidden history.
   };
 
   const startTransfer = useCallback(async () => {
@@ -120,7 +120,7 @@ const P2PShare = () => {
         xhr.send(formData);
       });
 
-      setStatusMessage(`✓ ${selectedFile.name} uploaded successfully`);
+      setStatusMessage(`✓ ${selectedFile.name} stored on server; not delivered to an agent`);
       await fetchTransfers();
       setSelectedFile(null);
       setTimeout(() => {
@@ -136,7 +136,7 @@ const P2PShare = () => {
 
   // Download file
   const downloadFile = (transfer: TransferItem) => {
-    window.open(`${API_BASE}/api/transfer/download/${transfer.transfer_id}/${transfer.filename}`, '_blank');
+    window.open(`${API_BASE}/api/transfer/download/${encodeURIComponent(transfer.transfer_id)}/${encodeURIComponent(transfer.filename)}`, '_blank');
   };
 
   const formatSize = (bytes: number): string => {
@@ -154,11 +154,11 @@ const P2PShare = () => {
             Neural <span className="text-green-500">Injection</span>
           </h1>
           <div className="aeyes-divider mt-2 w-56 md:w-80" />
-          <p className="text-slate-400 font-rajdhani text-xs tracking-widest mt-1 uppercase">Encrypted P2P Data Tunneling</p>
+          <p className="text-slate-400 font-rajdhani text-xs tracking-widest mt-1 uppercase">Server-mediated file sharing</p>
         </div>
         <div className="flex items-center gap-2 px-4 py-2 bg-green-600/10 border border-green-500/30 rounded-lg text-green-500 text-[10px] font-orbitron uppercase">
            <Zap size={14} />
-           Tunnel: {isConnected ? 'LIVE' : 'REST'}
+           Updates: {isConnected ? 'LIVE' : 'POLLING'}
         </div>
       </div>
 
@@ -186,7 +186,7 @@ const P2PShare = () => {
               <div className="text-center max-w-md">
                  <h3 className="text-2xl font-orbitron text-white mb-3 tracking-widest uppercase">Injection Console</h3>
                  <p className="text-slate-500 font-rajdhani text-sm leading-relaxed">
-                    Select a target neural node or drag and drop a file here to initiate an authorized data stream.
+                    Upload a file to the server for an authenticated user to download. The target selection is a label only: this does not deliver files to an agent or provide peer-to-peer encryption.
                  </p>
                  {statusMessage && (
                    <p className="text-green-500 text-xs font-mono-data mt-2">{statusMessage}</p>
@@ -259,7 +259,7 @@ const P2PShare = () => {
                    <div className="flex items-center gap-4">
                       <span className="text-green-500/60">SOURCE: CORTEX-SVR</span>
                       <ArrowRight size={12} className="text-green-500" />
-                      <span className="text-green-500/60">TARGET: {targetNode === 'all' ? 'ALL NODES' : targetNode}</span>
+                      <span className="text-green-500/60">TARGET LABEL: {targetNode === 'all' ? 'ALL NODES' : targetNode}</span>
                    </div>
                    <span className="flex items-center gap-2">
                       <ShieldCheck size={12} className="text-green-500" />

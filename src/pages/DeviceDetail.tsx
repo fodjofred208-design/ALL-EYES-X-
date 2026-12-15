@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import DeviceIcon from '../components/DeviceIcon';
+import { apiFetch } from '../utils/api';
 
 interface DetailData {
   device: Record<string, unknown>;
@@ -41,23 +42,31 @@ const DeviceDetail: React.FC = () => {
       return;
     }
 
-    const origin = window.location.origin;
-    fetch(`${origin}/api/device/${id}/detail`, { credentials: 'include' })
-      .then(r => {
-        if (!r.ok) throw new Error(r.status === 404 ? 'Device not found' : `HTTP ${r.status}`);
-        return r.json();
-      })
-      .then(j => { setData(j); setLoading(false); })
-      .catch(e => { setError(e.message); setLoading(false); });
+    let cancelled = false;
+    let inFlight = false;
+    setLoading(true);
+    setError('');
+    setData(null);
+    const load = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const details = await apiFetch<DetailData>(`/api/device/${encodeURIComponent(id)}/detail`);
+        if (!cancelled) {
+          setData(details);
+          setError('');
+        }
+      } catch (e) {
+        if (!cancelled) setError(e instanceof Error ? e.message : 'Unable to load device');
+      } finally {
+        inFlight = false;
+        if (!cancelled) setLoading(false);
+      }
+    };
+    void load();
+    const t = setInterval(load, 5000);
+    return () => { cancelled = true; clearInterval(t); };
 
-    // Live telemetry changes on every heartbeat, so keep the panel fresh.
-    const t = setInterval(() => {
-      fetch(`${window.location.origin}/api/device/${id}/detail`, { credentials: 'include' })
-        .then(r => (r.ok ? r.json() : null))
-        .then(j => { if (j) setData(j); })
-        .catch(() => { /* keep last good data */ });
-    }, 5000);
-    return () => clearInterval(t);
   }, [id]);
 
   if (loading) {

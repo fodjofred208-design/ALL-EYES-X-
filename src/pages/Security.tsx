@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import BackButton from '../components/BackButton';
+import NmapScanner from '../components/analysis/NmapScanner';
 import { 
   ShieldCheck, 
   ShieldAlert, 
@@ -300,6 +301,8 @@ const Security = () => {
             </div>
          </div>
       </div>
+      {/* Reuse the existing audited scan workflow; Analysis keeps its scanner. */}
+      <NmapScanner />
     </div>
   );
 };
