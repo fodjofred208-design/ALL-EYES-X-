@@ -19,6 +19,7 @@
 import os
 import sys
 import json
+import csv
 import time
 import uuid
 import socket
@@ -1165,7 +1166,7 @@ def collect_processor_info():
             for line in lines:
                 if line.upper().startswith('NODE') or 'Name' in line.split(',')[-1] if ',' in line else False:
                     continue
-                parts = line.split(',')
+                parts = next(csv.reader([line]))
                 if len(parts) >= 4:
                     # CSV format: Node,MaxClockSpeed,Name,NumberOfCores,NumberOfLogicalProcessors
                     # But order can vary — parse by header matching
@@ -1292,8 +1293,9 @@ def collect_memory_info():
             for line in lines:
                 if 'Capacity' in line or line.upper().startswith('NODE'):
                     continue
-                parts = line.split(',')
+                parts = next(csv.reader([line]))
                 if len(parts) >= 2:
+                    capacity_bytes = 0
                     try:
                         capacity_bytes = int(parts[1]) if len(parts) > 1 else 0
                         total_bytes += capacity_bytes
@@ -1330,7 +1332,7 @@ def collect_memory_info():
                     shell=True, timeout=5, stderr=subprocess.DEVNULL
                 ).decode('utf-8', errors='ignore')
                 for line in output2.split('\n'):
-                    parts = line.strip().split(',')
+                    parts = next(csv.reader([line.strip()]))
                     if len(parts) >= 2:
                         try:
                             mem_type = int(parts[-1])
@@ -1413,7 +1415,7 @@ def collect_gpu_info():
             for line in lines:
                 if 'Name' in line or line.upper().startswith('NODE'):
                     continue
-                parts = line.split(',')
+                parts = next(csv.reader([line]))
                 if len(parts) >= 2:
                     name = parts[1].strip() if len(parts) > 1 else ''
                     if name and name != 'Name':
@@ -1541,7 +1543,7 @@ def collect_storage_info():
             for line in lines:
                 if 'DeviceID' in line or line.upper().startswith('NODE'):
                     continue
-                parts = line.split(',')
+                parts = next(csv.reader([line]))
                 if len(parts) >= 2:
                     device = parts[1].strip()
                     try:
@@ -1583,7 +1585,7 @@ def collect_storage_info():
                 for line in lines2:
                     if 'Model' in line or line.upper().startswith('NODE'):
                         continue
-                    parts = line.split(',')
+                    parts = next(csv.reader([line]))
                     if len(parts) >= 2:
                         model = parts[1].strip()
                         # Try to match to a drive
@@ -1699,12 +1701,8 @@ def collect_network_info():
                     info['ip'] = addr.address
                 elif addr.family == sock_module.AF_INET6 and not info.get('ipv6'):
                     info['ipv6'] = addr.address
-                elif hasattr(sock_module, 'AF_PACKET') and addr.family == sock_module.AF_PACKET:
+                elif addr.family == getattr(psutil, 'AF_LINK', object()):
                     info['mac'] = addr.address
-                elif hasattr(addr, 'family') and not hasattr(sock_module, 'AF_PACKET'):
-                    # Windows: AF_LINK or similar
-                    if ':' in addr.address and not info['mac']:
-                        info['mac'] = addr.address
             
             if name in net_stats:
                 stats = net_stats[name]
@@ -1749,16 +1747,16 @@ def collect_network_info():
             for line in lines:
                 if 'Name' in line or line.upper().startswith('NODE'):
                     continue
-                parts = [p.strip() for p in line.split(',')]
+                parts = [p.strip() for p in next(csv.reader([line]))]
                 if len(parts) >= 4:
-                    name = parts[1] if parts[1] else parts[3]
+                    name = parts[1] or (parts[4] if len(parts) > 4 else '')
                     speed = 0
                     try:
-                        speed = int(parts[2]) // 1000000 if parts[2] else 0
+                        speed = int(parts[3]) // 1000000 if len(parts) > 3 and parts[3] else 0
                     except:
                         pass
                     interfaces.append({
-                        'name': name[:80] if len(parts) > 3 else parts[3][:80],
+                        'name': name[:80],
                         'ip': get_local_ip(),
                         'mac': parts[2] if ':' in parts[2] else '',
                         'speed_mbps': speed,
@@ -1802,7 +1800,7 @@ def collect_hardware_info():
                 shell=True, timeout=10, stderr=subprocess.DEVNULL
             ).decode('utf-8', errors='ignore')
             for line in output.split('\n'):
-                parts = line.strip().split(',')
+                parts = next(csv.reader([line.strip()]))
                 if len(parts) >= 4 and 'Manufacturer' not in line:
                     info['bios'] = {
                         'manufacturer': parts[1].strip(),
@@ -1821,7 +1819,7 @@ def collect_hardware_info():
                 shell=True, timeout=10, stderr=subprocess.DEVNULL
             ).decode('utf-8', errors='ignore')
             for line in output.split('\n'):
-                parts = line.strip().split(',')
+                parts = next(csv.reader([line.strip()]))
                 if len(parts) >= 3 and 'Manufacturer' not in line:
                     info['motherboard'] = {
                         'manufacturer': parts[1].strip(),
@@ -1840,7 +1838,7 @@ def collect_hardware_info():
                 shell=True, timeout=10, stderr=subprocess.DEVNULL
             ).decode('utf-8', errors='ignore')
             for line in output.split('\n'):
-                parts = line.strip().split(',')
+                parts = next(csv.reader([line.strip()]))
                 if len(parts) >= 2 and 'Manufacturer' not in line:
                     info['system'] = {
                         'manufacturer': parts[1].strip(),
@@ -1858,7 +1856,7 @@ def collect_hardware_info():
                 shell=True, timeout=10, stderr=subprocess.DEVNULL
             ).decode('utf-8', errors='ignore')
             for line in output.split('\n'):
-                parts = line.strip().split(',')
+                parts = next(csv.reader([line.strip()]))
                 if len(parts) >= 3 and 'Caption' not in line:
                     info['os'] = {
                         'caption': parts[1].strip(),
@@ -3514,7 +3512,9 @@ class ALLEYESXClient:
             err_msg = result.get('error', result.get('message', 'Unknown error'))
             print(f"[-] Registration attempt {attempt} failed: {err_msg}")
             if _can_failover(result) and len(SERVER_CANDIDATES) > 1:
-                self._select_server(alternate_only=True)
+                # Before any process identity has been learned, retry the full
+                # ordered probe: all routes may have been down at startup.
+                self._select_server(alternate_only=self._server_process_id is not None)
             print(f"[*] Retrying in {wait}s...")
             time.sleep(wait)
 
